@@ -33,7 +33,7 @@ use crate::{
     paths::atomic_write,
 };
 
-pub const NODE_VERSION: &str = "24.19.0";
+pub const NODE_VERSION: &str = "24.22.3";
 const NODE_BASES: [&str; 2] = [
     "https://nodejs.org/dist",
     "https://npmmirror.com/mirrors/node",
@@ -57,16 +57,16 @@ const NPM_WAITING_AFTER: Duration = Duration::from_secs(30);
 const RELEASE_SOURCE_ATTEMPTS: usize = 3;
 const RELEASE_NODE_ASSETS: [(&str, &str); 3] = [
     (
-        "node-v24.19.0-darwin-arm64.tar.gz",
-        "8294b7aa9b03997481c06babf1e8b270c859358f27da57a11509afe537ac381d",
+        "node-v24.22.3-darwin-arm64.tar.gz",
+        "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd",
     ),
     (
-        "node-v24.19.0-darwin-x64.tar.gz",
-        "d1b5e999db158c62fe8f7267a4476b035d8bd93b1a605bac24a3f0dd166e3316",
+        "node-v24.22.3-darwin-x64.tar.gz",
+        "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7",
     ),
     (
-        "node-v24.19.0-win-x64.zip",
-        "57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73",
+        "node-v24.22.3-win-x64.zip",
+        "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
     ),
 ];
 
@@ -3122,7 +3122,7 @@ mod tests {
         fs::create_dir_all(node.parent().unwrap()).unwrap();
         fs::write(
             &node,
-            b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v24.19.0; exit 0; fi\nscript=\"$1\"\nshift\nexec \"$script\" \"$@\"\n",
+            format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v{NODE_VERSION}; exit 0; fi\nscript=\"$1\"\nshift\nexec \"$script\" \"$@\"\n"),
         )
         .unwrap();
         fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();

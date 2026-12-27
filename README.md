@@ -54,7 +54,7 @@ Settings keeps language, light/dark/system theme, the optional balance card, pro
 
 - macOS arm64 and x64 DMG installers
 - Windows x64 per-user NSIS installer; no portable ZIP
-- Pinned Node.js 24.19.0, admitted only by platform-specific SHA-256
+- Pinned Node.js 24.22.3, admitted only by platform-specific SHA-256
 - Exact `@deepseek-ai/dsh` installation through the configured npm registries
 - A stable terminal `dsh` command backed by the launcher's private runtime
 - Browser selection, system tray lifecycle, English/Simplified Chinese, and light/dark/system themes

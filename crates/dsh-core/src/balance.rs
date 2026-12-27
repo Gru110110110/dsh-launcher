@@ -45,9 +45,7 @@ const PET_BRIDGE_PACKAGE: &str = "pet-bridge";
 /// Loader entry ids inside the mounted entry lists.
 const BALANCE_BRIDGE_ENTRY_ID: &str = "balance-bridge";
 const PET_BRIDGE_ENTRY_ID: &str = "pet-bridge";
-/// The one include row the overlay inserts. It carries `group: true`, and the
-/// plugin inventory skips group rows, so only the named bridges it mounts are
-/// listed as plugins.
+/// Stable id for the include row the overlay inserts.
 const BRIDGES_INCLUDE_ID: &str = "dsh-desktop-bridges";
 
 pub const BALANCE_LISTEN_ENV: &str = "DSH_DESKTOP_BALANCE_LISTEN";
@@ -362,14 +360,13 @@ fn stage_overlay(paths: &ApplicationPaths, include_pet: bool) -> AppResult<PathB
     let entry_list = stage_entry_list(paths, include_pet)?;
     let entry_list_url =
         url::Url::from_file_path(&entry_list).map_err(|_| AppError::new("invalidPath"))?;
+    // Include takes a { path } config. Cordis requires an entry array when
+    // `group: true` is set, so the Include must use its own config schema.
     let overlay = format!(
         "# DSH Launcher bridge overlay. Generated on service start; do not edit.\n\
          # Injected through `dsh web --patch`; it never changes the user's Harness profile.\n\
-         # The include row is a group, so the Harness plugin inventory lists only the\n\
-         # named bridge plugins it mounts.\n\
          - insert:\n\
          \x20   - id: {BRIDGES_INCLUDE_ID}\n\
-         \x20     group: true\n\
          \x20     name: \"cordis:include\"\n\
          \x20     config:\n\
          \x20       path: \"{entry_list_url}\"\n"
@@ -815,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_bridges_mount_as_named_packages_behind_one_hidden_include() {
+    fn staged_bridges_mount_as_named_packages_through_one_include() {
         let home = tempfile::tempdir().expect("temporary desktop home");
         let paths = ApplicationPaths::from_home(home.path());
         stage_module(&paths.balance_bridge_module, BALANCE_BRIDGE_SOURCE).unwrap();
@@ -825,11 +822,10 @@ mod tests {
 
         let overlay = stage_overlay(&paths, true).unwrap();
         let overlay_text = fs::read_to_string(&overlay).unwrap();
-        // The overlay never names a staged file path: it mounts one hidden
-        // include row, and the plugin inventory lists only what the entry list
-        // mounts under a bridge package name.
+        // Include loads the staged list by path. The group flag would require
+        // an inline array and make Cordis reject this config.
         assert!(overlay_text.contains(&format!("id: {BRIDGES_INCLUDE_ID}")));
-        assert!(overlay_text.contains("group: true"));
+        assert!(!overlay_text.contains("group:"));
         assert!(overlay_text.contains("name: \"cordis:include\""));
         assert!(!overlay_text.contains(".mjs"));
         assert!(overlay != paths.balance_only_overlay);
@@ -865,6 +861,7 @@ mod tests {
         let balance_only = stage_overlay(&paths, false).unwrap();
         let balance_only_text = fs::read_to_string(&balance_only).unwrap();
         assert!(balance_only_text.contains("balance-only.json"));
+        assert!(!balance_only_text.contains("group:"));
         let balance_only_rows: serde_json::Value =
             serde_json::from_slice(&fs::read(&paths.balance_only_entry_list).unwrap()).unwrap();
         let balance_only_rows = balance_only_rows.as_array().unwrap();
