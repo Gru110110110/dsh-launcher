@@ -81,7 +81,10 @@ const DEFAULT_PROFILE: &str = "web";
 const PNPM_VERSION: &str = "10.12.3";
 const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const MARKET_CATALOG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+// Keep the desktop reader's limit independent of the publisher's input and output.
 const CATALOG_MAX_BYTES: usize = 96 * 1024 * 1024;
+const UPSTREAM_CATALOG_MAX_BYTES: usize = 128 * 1024 * 1024;
+const PUBLISHED_CATALOG_MAX_BYTES: usize = 64 * 1024 * 1024;
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const TARBALL_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -4980,9 +4983,9 @@ fn fetch_trusted_catalog_with(
     let bytes = fetch_bytes(
         &catalog_url,
         CATALOG_FETCH_TIMEOUT,
-        CATALOG_MAX_BYTES,
+        UPSTREAM_CATALOG_MAX_BYTES,
         "marketCatalogInvalid",
-        "market catalog",
+        "upstream market catalog",
     )?;
     let trust = CatalogTrustMeta {
         commit: head.to_owned(),
@@ -5011,6 +5014,7 @@ fn build_marketplace_publication(
     let generated_at = sanitized.generated_at.clone();
     let published_catalog = serde_json::to_vec(&sanitized)
         .map_err(|error| AppError::new("marketCatalogInvalid").detail(error.to_string()))?;
+    validate_published_catalog_size(published_catalog.len())?;
     let published_sha256 = sha256_bytes(&published_catalog);
 
     let current = current_manifest
@@ -5048,6 +5052,15 @@ fn build_marketplace_publication(
         },
         catalog: published_catalog,
     }))
+}
+
+fn validate_published_catalog_size(size: usize) -> AppResult<()> {
+    if size > PUBLISHED_CATALOG_MAX_BYTES {
+        return Err(AppError::new("marketCatalogInvalid").detail(format!(
+            "published market catalog is {size} bytes; limit is {PUBLISHED_CATALOG_MAX_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn valid_commit_sha(value: &str) -> bool {
@@ -9344,6 +9357,18 @@ if (root / 'fail').exists(): sys.exit(7)
         manifest.repository = MARKET_REPOSITORY.into();
         manifest.slot = "../catalog".into();
         assert!(validate_publication_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn publication_uses_separate_upstream_output_and_client_limits() {
+        assert_eq!(UPSTREAM_CATALOG_MAX_BYTES, 128 * 1024 * 1024);
+        assert_eq!(PUBLISHED_CATALOG_MAX_BYTES, 64 * 1024 * 1024);
+        assert_eq!(CATALOG_MAX_BYTES, 96 * 1024 * 1024);
+        validate_published_catalog_size(PUBLISHED_CATALOG_MAX_BYTES).expect("exact limit");
+        let error = validate_published_catalog_size(PUBLISHED_CATALOG_MAX_BYTES + 1)
+            .expect_err("one byte over the publication limit");
+        assert!(error.to_string().contains("67108865"));
+        assert!(error.to_string().contains("67108864"));
     }
 
     #[test]
