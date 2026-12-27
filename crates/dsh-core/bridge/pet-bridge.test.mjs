@@ -226,6 +226,28 @@ test("recognizes model-facing tool failures without internal error metadata", ()
   ).toBe(PetState.ERROR);
 });
 
+test("recognizes a tool message's top-level failure flag", () => {
+  const reducer = new PetReducer();
+  reducer.handle(session, { type: "turn/start" });
+  reducer.handle(session, {
+    type: "tool/call",
+    data: { name: "find", callId: "failed-call" },
+  });
+
+  expect(reducer.handle(session, {
+    type: "tool/result",
+    data: {
+      message: {
+        role: "tool",
+        source: { kind: "tool", callId: "failed-call" },
+        toolCallId: "failed-call",
+        isError: true,
+        content: [{ type: "text", text: "not found" }],
+      },
+    },
+  })).toMatchObject({ state: PetState.ERROR, phase: "tool-error" });
+});
+
 test("waiting outranks working across sessions", () => {
   const reducer = new PetReducer();
   reducer.handle(session, { type: "turn/start" });

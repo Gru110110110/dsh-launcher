@@ -35,10 +35,12 @@ use crate::{
     paths::atomic_write,
     pet::{PetBridgeEndpoint, PetListener, PetService, PetSnapshot},
     process_recovery::recover_owned_services,
+    profile_check::{check_credentials, credential_check_failed},
     runtime::terminate_tree,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const STARTUP_DIAGNOSTIC_GRACE: Duration = Duration::from_millis(100);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -159,6 +161,52 @@ pub struct ServerManager {
     shutdown_pid: Option<u32>,
     #[cfg(windows)]
     job: Option<WindowsProcessGuard>,
+}
+
+#[derive(Default)]
+struct StartupDiagnostics {
+    address_in_use: bool,
+    incompatible_plugins: BTreeSet<String>,
+    inactive_packages: BTreeSet<String>,
+    optional_activation_report: bool,
+    repairable_projection_cache: bool,
+    credential_permissions: Option<AppError>,
+}
+
+impl StartupDiagnostics {
+    fn observe(&mut self, line: &str) {
+        self.address_in_use |= line.contains("EADDRINUSE");
+        if let Some(package) = incompatible_loader_package(line) {
+            self.incompatible_plugins.insert(package.clone());
+            self.inactive_packages.insert(package);
+        }
+        self.optional_activation_report |=
+            line.starts_with("dsh: warning: ") && line.ends_with(" did not activate");
+        if self.optional_activation_report
+            && let Some(package) = inactive_startup_package(line)
+        {
+            self.inactive_packages.insert(package.to_owned());
+        }
+        self.repairable_projection_cache |= projection_cache_schema_failure(line);
+        if let Some(error) = credential_permissions_error(line) {
+            self.credential_permissions = Some(error);
+        }
+    }
+
+    fn verify_marketplace_packages(&self, packages: &[String]) -> AppResult<()> {
+        let inactive = packages
+            .iter()
+            .filter(|package| self.inactive_packages.contains(*package))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if inactive.is_empty() {
+            return Ok(());
+        }
+        let names = inactive.join(", ");
+        Err(AppError::new("marketPluginActivationFailed")
+            .value("plugins", &names)
+            .detail(names))
+    }
 }
 
 impl ServerManager {
@@ -297,6 +345,14 @@ impl ServerManager {
     }
 
     pub fn start_cancellable(&mut self, cancelled: impl Fn() -> bool) -> AppResult<String> {
+        self.start_with_plugin_verification(&[], cancelled)
+    }
+
+    pub fn start_with_plugin_verification(
+        &mut self,
+        marketplace_packages: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> AppResult<String> {
         if cancelled() {
             return Err(AppError::new("deploymentCancelled"));
         }
@@ -311,11 +367,15 @@ impl ServerManager {
             log::warn!("recovered {recovered} stale DSH service process tree(s)");
         }
         self.stop()?;
+        let dsh_home = std::env::var_os("DSH_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.dsh_home.clone());
+        check_credentials(&self.paths, &dsh_home)?;
         let plan = prepare_balance_launch(&self.paths);
         if let Some(reason) = plan.unavailable_reason {
             log::warn!("balance bridge unavailable for this launch: {reason}");
         }
-        match self.start_attempt(&plan, &cancelled) {
+        match self.start_attempt(&plan, marketplace_packages, &cancelled) {
             Ok(url) => {
                 self.activate_bridges(&plan);
                 Ok(url)
@@ -325,7 +385,7 @@ impl ServerManager {
                     "Harness did not start with the pet bridge; retrying with balance only: {error}"
                 );
                 let balance_only = plan.without_pet();
-                match self.start_attempt(&balance_only, &cancelled) {
+                match self.start_attempt(&balance_only, marketplace_packages, &cancelled) {
                     Ok(url) => {
                         self.activate_bridges(&balance_only);
                         Ok(url)
@@ -337,7 +397,7 @@ impl ServerManager {
                             "Harness did not start with the balance bridge overlay; retrying without it: {balance_error}"
                         );
                         let bare = balance_only.without_overlay();
-                        match self.start_attempt(&bare, &cancelled) {
+                        match self.start_attempt(&bare, marketplace_packages, &cancelled) {
                             Ok(url) => {
                                 self.activate_bridges(&bare);
                                 Ok(url)
@@ -356,7 +416,7 @@ impl ServerManager {
                     "Harness did not start with the balance bridge overlay; retrying without it: {error}"
                 );
                 let bare = plan.without_overlay();
-                match self.start_attempt(&bare, &cancelled) {
+                match self.start_attempt(&bare, marketplace_packages, &cancelled) {
                     Ok(url) => {
                         self.activate_bridges(&bare);
                         Ok(url)
@@ -380,6 +440,7 @@ impl ServerManager {
     fn start_attempt(
         &mut self,
         plan: &BalanceLaunchPlan,
+        marketplace_packages: &[String],
         cancelled: impl Fn() -> bool,
     ) -> AppResult<String> {
         let environment = self.service_environment(&plan.env)?;
@@ -480,7 +541,7 @@ impl ServerManager {
                 self.job = Some(job);
             }
             let deadline = Instant::now() + READY_TIMEOUT;
-            let mut address_in_use = false;
+            let mut diagnostics = StartupDiagnostics::default();
             while Instant::now() < deadline {
                 #[cfg(windows)]
                 if let Some(job) = self.job.as_ref() {
@@ -492,16 +553,34 @@ impl ServerManager {
                 }
                 match receiver.recv_timeout(Duration::from_millis(200)) {
                     Ok(line) => {
-                        address_in_use |= line.contains("EADDRINUSE");
-                        if let Some(package) = incompatible_loader_package(&line) {
-                            incompatible_plugins.insert(package);
-                        }
-                        repairable_projection_cache |= projection_cache_schema_failure(&line);
+                        diagnostics.observe(&line);
                         if let Some(url) = parse_web_url(&line) {
                             if self.is_running() {
                                 self.web_url = Some(url.clone());
                                 match self.verify_web_ready(&url, &cancelled) {
-                                    Ok(()) => return Ok(url),
+                                    Ok(()) => {
+                                        if !marketplace_packages.is_empty() {
+                                            // The Web URL and Loader warnings arrive on separate
+                                            // pipes. Allow the stderr reader to catch up before
+                                            // committing a pending marketplace installation.
+                                            let until = Instant::now() + STARTUP_DIAGNOSTIC_GRACE;
+                                            while Instant::now() < until {
+                                                let Ok(line) = receiver.recv_timeout(
+                                                    until.saturating_duration_since(Instant::now()),
+                                                ) else {
+                                                    break;
+                                                };
+                                                diagnostics.observe(&line);
+                                            }
+                                            if let Err(error) = diagnostics
+                                                .verify_marketplace_packages(marketplace_packages)
+                                            {
+                                                self.stop()?;
+                                                return Err(error);
+                                            }
+                                        }
+                                        return Ok(url);
+                                    }
                                     Err(error) if error.code == "deploymentCancelled" => {
                                         self.stop()?;
                                         return Err(error);
@@ -516,18 +595,19 @@ impl ServerManager {
                     Err(_) => break,
                 }
             }
-            // The document probe can outlive later loader errors. Retain their
-            // sanitized recovery hints before stopping the failed service.
-            for line in receiver.try_iter() {
-                address_in_use |= line.contains("EADDRINUSE");
-                if let Some(package) = incompatible_loader_package(&line) {
-                    incompatible_plugins.insert(package);
-                }
-                repairable_projection_cache |= projection_cache_schema_failure(&line);
-            }
             self.stop()?;
+            // Stopping joins the output readers. Also collect diagnostics
+            // that arrived while the document probe or shutdown was in flight.
+            for line in receiver.try_iter() {
+                diagnostics.observe(&line);
+            }
+            if let Some(error) = diagnostics.credential_permissions {
+                return Err(error);
+            }
+            incompatible_plugins.extend(diagnostics.incompatible_plugins);
+            repairable_projection_cache |= diagnostics.repairable_projection_cache;
             if !use_free_port {
-                default_address_in_use = address_in_use;
+                default_address_in_use = diagnostics.address_in_use;
             }
         }
         let mut error = AppError::new(if default_address_in_use {
@@ -985,17 +1065,24 @@ fn signal_guard_group(group: u32, signal: libc::c_int) -> std::io::Result<()> {
 /// bridge that breaks Harness startup must never take the core service down
 /// with it.
 fn should_retry_without_overlay(plan: &BalanceLaunchPlan, error: &AppError) -> bool {
-    plan.overlay_active() && error.code != "deploymentCancelled"
+    plan.overlay_active() && bridge_retryable_start_error(error)
 }
 
 fn should_retry_without_pet(plan: &BalanceLaunchPlan, error: &AppError) -> bool {
-    plan.pet_active() && error.code != "deploymentCancelled"
+    plan.pet_active() && bridge_retryable_start_error(error)
+}
+
+fn bridge_retryable_start_error(error: &AppError) -> bool {
+    !credential_check_failed(error)
+        && !matches!(
+            error.code.as_str(),
+            "deploymentCancelled" | "marketPluginActivationFailed"
+        )
 }
 
 /// The `dsh web` argument vector. The launcher-level `--patch` option belongs
-/// to the web subcommand and must precede every app-level pass-through flag
-/// (`--port`), which the CLI forwards verbatim from the first token it does
-/// not recognize.
+/// to the web subcommand and must precede the app-level flags forwarded to
+/// Harness. The desktop app owns browser selection and opening.
 fn guard_web_args(
     overlay: Option<&std::ffi::OsStr>,
     use_free_port: bool,
@@ -1005,6 +1092,7 @@ fn guard_web_args(
         args.push(std::ffi::OsString::from("--patch"));
         args.push(overlay.to_os_string());
     }
+    args.push(std::ffi::OsString::from("--no-open"));
     if use_free_port {
         args.push(std::ffi::OsString::from("--port"));
         args.push(std::ffi::OsString::from("0"));
@@ -1214,6 +1302,34 @@ fn incompatible_loader_package(line: &str) -> Option<String> {
     valid_npm_package_name(package).then(|| package.to_owned())
 }
 
+fn inactive_startup_package(line: &str) -> Option<&str> {
+    let (id, rest) = line.split_once(" (")?;
+    if id != "(no id)" && (id.is_empty() || id.chars().any(char::is_whitespace)) {
+        return None;
+    }
+    let (specifier, _) = rest.split_once("): ")?;
+    // A bundle can mount a subpath of its own package. Match only the package
+    // portion against the exact receipt name being verified.
+    let slash = specifier
+        .match_indices('/')
+        .nth(usize::from(specifier.starts_with('@')));
+    let name = slash.map_or(specifier, |(end, _)| &specifier[..end]);
+    valid_npm_package_name(name).then_some(name)
+}
+
+fn credential_permissions_error(line: &str) -> Option<AppError> {
+    let line = line
+        .trim_start()
+        .strip_prefix("Error: credentials-local: ")?;
+    let (_, mode) = line.rsplit_once(" is readable beyond its owner (mode ")?;
+    let (mode, _) = mode.split_once(");")?;
+    if mode.is_empty() || mode.len() > 3 {
+        return None;
+    }
+    let mode = u32::from_str_radix(mode, 8).ok()?;
+    Some(AppError::new("credentialsPermissions").value("mode", format!("{mode:04o}")))
+}
+
 /// Recognize only the durable projection-cache boundary and reduce the result
 /// to a boolean. Raw service output can contain user paths or session content
 /// and must never be copied into the launcher snapshot.
@@ -1320,21 +1436,31 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, ["web", "--patch", "/tmp/overlay.yml", "--port", "0"]);
+        assert_eq!(
+            args,
+            [
+                "web",
+                "--patch",
+                "/tmp/overlay.yml",
+                "--no-open",
+                "--port",
+                "0"
+            ]
+        );
 
         let args = guard_web_args(None, false);
         let args: Vec<_> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, ["web"]);
+        assert_eq!(args, ["web", "--no-open"]);
 
         let args = guard_web_args(None, true);
         let args: Vec<_> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, ["web", "--port", "0"]);
+        assert_eq!(args, ["web", "--no-open", "--port", "0"]);
     }
 
     #[cfg(windows)]
@@ -1365,9 +1491,41 @@ mod tests {
             &AppError::new("deploymentCancelled")
         ));
         assert!(!should_retry_without_overlay(
+            &plan,
+            &AppError::new("credentialsPermissions")
+        ));
+        assert!(!should_retry_without_overlay(
             &BalanceLaunchPlan::default(),
             &AppError::new("serviceNoAddress")
         ));
+    }
+
+    #[test]
+    fn startup_diagnostics_reject_only_pending_packages_that_failed_to_activate() {
+        let mut diagnostics = StartupDiagnostics::default();
+        diagnostics.observe("notice (@scope/healthy): informational message");
+        diagnostics.observe("dsh: warning: 2 entries did not activate");
+        diagnostics.observe("outside (@scope/unrelated): failed to import: error");
+        diagnostics
+            .observe("pending (@scope/new-plugin/host): pending (waiting for service: missing)");
+        diagnostics
+            .verify_marketplace_packages(&["@scope/healthy".into()])
+            .unwrap();
+        let error = diagnostics
+            .verify_marketplace_packages(&["@scope/new-plugin".into()])
+            .unwrap_err();
+        assert_eq!(error.code, "marketPluginActivationFailed");
+        assert_eq!(error.values["plugins"], "@scope/new-plugin");
+    }
+
+    #[test]
+    fn credential_permission_diagnostic_keeps_only_the_octal_mode() {
+        let line = "    Error: credentials-local: /private/synthetic.yml is readable beyond its owner (mode 644); run \"chmod 600 /private/synthetic.yml\" before starting again";
+        let error = credential_permissions_error(line).unwrap();
+        assert_eq!(error.code, "credentialsPermissions");
+        assert_eq!(error.values["mode"], "0644");
+        assert!(error.safe_detail.is_none());
+        assert!(credential_permissions_error(&line.replace("644", "secret")).is_none());
     }
 
     #[test]
@@ -2078,7 +2236,10 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(args, ["web", "--patch", "/tmp/dsh-test-overlay.yml"]);
+        assert_eq!(
+            args,
+            ["web", "--patch", "/tmp/dsh-test-overlay.yml", "--no-open"]
+        );
         // The service script exits at once, so the guard reaps it and the
         // group teardown ends the guard itself.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2090,7 +2251,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_service_guard_without_overlay_keeps_the_plain_web_arguments() {
+    fn unix_service_guard_without_overlay_still_disables_browser_handoff() {
         let temp = tempfile::tempdir().unwrap();
         let paths = ApplicationPaths::from_home(temp.path().join("desktop"));
         paths.ensure_dirs().unwrap();
@@ -2125,7 +2286,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(argv_file.exists());
-        assert_eq!(fs::read_to_string(&argv_file).unwrap(), "web\n");
+        assert_eq!(fs::read_to_string(&argv_file).unwrap(), "web\n--no-open\n");
         let deadline = Instant::now() + Duration::from_secs(5);
         while guard.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));

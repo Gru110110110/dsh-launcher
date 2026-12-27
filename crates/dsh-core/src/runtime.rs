@@ -223,14 +223,18 @@ pub fn rollback_harness_runtime(
 }
 
 pub fn is_runtime_ready(paths: &ApplicationPaths) -> bool {
-    let Some(version) = installed_version(paths) else {
-        return false;
-    };
-    let Ok(expected_node) = resolve_node_version() else {
-        return false;
-    };
-    node_version(paths, &paths.node_dir).as_deref() == Some(expected_node.as_str())
-        && dsh_valid(paths, &paths.node_dir, &paths.dsh_dir, &version)
+    // An explicit runtime override still controls deployment. The compiled
+    // pin is the version for fresh installs and updates, not a boot minimum.
+    if std::env::var_os("DSH_DESKTOP_NODE_VERSION").is_some() {
+        let Ok(expected) = resolve_node_version() else {
+            return false;
+        };
+        if node_version(paths, &paths.node_dir).as_deref() != Some(expected.as_str()) {
+            return false;
+        }
+    }
+    installed_version(paths)
+        .is_some_and(|version| runtime_pair_valid(paths, &paths.node_dir, &paths.dsh_dir, &version))
 }
 
 pub fn latest_harness_version(
@@ -3923,6 +3927,41 @@ mod tests {
 
         assert!(!has_runtime_seed_capacity(source, required - 1));
         assert!(has_runtime_seed_capacity(source, required));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_keeps_a_valid_existing_runtime_on_an_older_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ApplicationPaths::from_home(temp.path());
+        paths.ensure_dirs().unwrap();
+        write_fake_runtime(&paths, &paths.dsh_dir, "0.3.0-rc.5");
+        let node = fs::read_to_string(&paths.node_bin).unwrap();
+        fs::write(&paths.node_bin, node.replace(NODE_VERSION, "24.19.0")).unwrap();
+        fs::write(&paths.version_file, b"0.3.0-rc.5\n").unwrap();
+
+        let version = deploy_runtime(
+            &paths,
+            false,
+            None,
+            HarnessUpdateChannel::default(),
+            &DeploymentController::default(),
+            |event| {
+                assert!(!matches!(
+                    event,
+                    DeploymentEvent::Activity {
+                        code: ActivityCode::ResolvingVersion,
+                        ..
+                    }
+                ));
+            },
+        )
+        .unwrap();
+        assert_eq!(version, "0.3.0-rc.5");
+        assert_eq!(
+            node_version(&paths, &paths.node_dir).as_deref(),
+            Some("24.19.0")
+        );
     }
 
     #[test]

@@ -1,4 +1,15 @@
-use std::{ffi::OsStr, process::Command};
+use std::{
+    ffi::OsStr,
+    io::Read,
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{AppError, AppResult};
+
+pub(crate) const OUTPUT_CAP: usize = 256 * 1024;
+const READER_GRACE: Duration = Duration::from_secs(5);
 
 /// Create a subprocess with the launcher's platform-wide visibility policy.
 ///
@@ -38,6 +49,108 @@ pub(crate) fn configure_process_group(command: &mut Command) {
     command.creation_flags(
         CREATE_NEW_PROCESS_GROUP | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
     );
+}
+
+/// Run a child to completion with output capture and a hard timeout. Output
+/// is delivered over a channel with a bounded grace period so a backgrounded
+/// grandchild that keeps the pipes open can never block the caller forever.
+pub(crate) fn run_child(mut command: Command, timeout: Duration) -> AppResult<(bool, String)> {
+    configure_process_group(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| AppError::io("processSpawnFailed", &error))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let streams: Vec<Box<dyn Read + Send>> = stdout
+        .map(|stream| Box::new(stream) as Box<dyn Read + Send>)
+        .into_iter()
+        .chain(stderr.map(|stream| Box::new(stream) as Box<dyn Read + Send>))
+        .collect();
+    let readers = streams.len();
+    for mut reader in streams {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut buffer = [0_u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if output.len() < OUTPUT_CAP {
+                            let take = n.min(OUTPUT_CAP - output.len());
+                            output.extend_from_slice(&buffer[..take]);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        log::debug!("child output read failed: {error}");
+                        break;
+                    }
+                }
+            }
+            let _ = sender.send(output);
+        });
+    }
+    drop(sender);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = collect_reader_output(&receiver, readers);
+                return Ok((
+                    status.success(),
+                    String::from_utf8_lossy(&output).into_owned(),
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child(&mut child);
+                    let _ = child.wait();
+                    let output = collect_reader_output(&receiver, readers);
+                    let text = String::from_utf8_lossy(&output).into_owned();
+                    return Ok((false, format!("timed out after {timeout:?}; {text}")));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                let _ = collect_reader_output(&receiver, readers);
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+fn collect_reader_output(receiver: &std::sync::mpsc::Receiver<Vec<u8>>, readers: usize) -> Vec<u8> {
+    let deadline = Instant::now() + READER_GRACE;
+    let mut combined = Vec::new();
+    for _ in 0..readers {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(output) = receiver.recv_timeout(remaining) else {
+            break;
+        };
+        if combined.len() < OUTPUT_CAP {
+            let take = output.len().min(OUTPUT_CAP - combined.len());
+            combined.extend_from_slice(&output[..take]);
+        }
+    }
+    combined
+}
+
+fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Kill the whole tree: `child.kill()` only terminates the direct
+        // child, and surviving grandchildren holding the output pipes would
+        // stall the reader forever.
+        crate::runtime::terminate_tree(child.id(), true);
+    }
 }
 
 #[cfg(test)]

@@ -86,7 +86,7 @@ function toolCallIdOf(event, fallback = "") {
 }
 
 function toolResultFailed(event) {
-  if (event?.data?.error) return true;
+  if (event?.data?.error || event?.data?.message?.isError === true) return true;
   const content = event?.data?.message?.content;
   return Array.isArray(content)
     && content.some((item) => item?.type === "tool-result" && item.isError === true);

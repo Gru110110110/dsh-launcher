@@ -2,7 +2,7 @@
 
 English | [中文](https://github.com/Gru110110110/deepseek-harness-desktop-launcher/blob/main/README.zh.md)
 
-Want to use DeepSeek Harness without first wrestling with Node, npm, and launch commands? DSH Launcher is an unofficial desktop launcher built around the published `@deepseek-ai/dsh` package, with that setup handled inside the app. Install it once, then double-click to prepare a verified, isolated runtime, start the official `dsh web`, and open the original Harness Web UI in your chosen browser.
+Want to use DeepSeek Harness without first wrestling with Node, npm, and launch commands? DSH Launcher is an unofficial desktop launcher built around the published `@deepseek-ai/dsh` package, with that setup handled inside the app. Double-click the launcher to prepare a verified, isolated runtime and start the official `dsh web`. Once the service is ready, the launcher automatically opens the original Harness Web UI in your chosen browser.
 
 Launch management, updates, the plugin marketplace, remote access, and Desktop Pet all live in one window. The managed runtime stays separate from your existing Harness data, and a failed deployment preserves the working environment.
 
@@ -18,7 +18,7 @@ Technical architecture, data-safety guarantees, and release details live in [doc
 
 The home page prepares and verifies the private Node.js/Harness runtime, starts or stops the official service, shows its real address and uptime, and opens the official Web UI in the browser you choose. Harness and desktop updates are surfaced separately so you always know what is changing. If an update leaves an incompatible derived session index or third-party plugin, **Repair and start** rebuilds the index from retained session logs and removes only identified incompatible plugins through recoverable transactions. Finalized repair backups are automatically bounded by age, count, and total size and can be reviewed or cleaned in Settings.
 
-The launcher verifies that the Web page responds before reporting a successful start and reports unexpected service exits. If an update leaves the page unreachable, stop the service and roll back to the retained previous Harness version from the home page.
+An existing working runtime can start offline. The launcher checks Web readiness, reports unexpected service exits, and explains credential-file problems that block startup. If an update leaves the page unreachable, stop the service and roll back to the retained previous Harness version from the home page.
 
 If local file access fails during startup, the error shows the affected path when available so you can identify the blocked location. Windows stop and restart diagnostics remain available even when the service output connection closes.
 

@@ -425,10 +425,22 @@ impl AppState {
         let (value, previous_web_url) = {
             let mut snapshot = self.snapshot.lock().expect("snapshot poisoned");
             let previous_web_url = snapshot.web_url.clone();
+            let previous_ready_url = if snapshot.phase == LauncherPhase::Ready {
+                previous_web_url.as_deref()
+            } else {
+                None
+            };
             if !update(&mut snapshot) {
                 return false;
             }
             snapshot.revision = snapshot.revision.saturating_add(1);
+            if !self.quitting.load(Ordering::SeqCst)
+                && let Err(error) = self
+                    .browsers
+                    .open_ready_session(&snapshot, previous_ready_url)
+            {
+                log::warn!("automatic Harness browser open failed: {}", error.code);
+            }
             (snapshot.clone(), previous_web_url)
         };
         let web_url_changed = value.web_url != previous_web_url;
@@ -577,12 +589,13 @@ impl AppState {
                 self.fail(error.clone());
                 return Err(error);
             }
-            server.start().and_then(|url| {
-                if had_pending_market_change {
-                    server.verify_web_ready(&url, || self.quitting.load(Ordering::SeqCst))?;
-                }
-                Ok(url)
-            })
+            self.marketplace
+                .pending_web_install_packages()
+                .and_then(|packages| {
+                    server.start_with_plugin_verification(&packages, || {
+                        self.quitting.load(Ordering::SeqCst)
+                    })
+                })
         };
         match restarted {
             Ok(url) => {
@@ -1170,11 +1183,15 @@ impl AppState {
             snapshot.progress = ProgressState::Indeterminate;
         });
         let started = self
-            .server
-            .lock()
-            .expect("server poisoned")
-            .start_cancellable(|| {
-                controller.is_cancelled() || self.quitting.load(Ordering::SeqCst)
+            .marketplace
+            .pending_web_install_packages()
+            .and_then(|packages| {
+                self.server
+                    .lock()
+                    .expect("server poisoned")
+                    .start_with_plugin_verification(&packages, || {
+                        controller.is_cancelled() || self.quitting.load(Ordering::SeqCst)
+                    })
             });
         if self.quitting.load(Ordering::SeqCst) {
             return;
@@ -3005,11 +3022,13 @@ impl MarketService for MarketActivationService<'_> {
     fn start(&mut self) -> AppResult<()> {
         let outcome = {
             let mut server = self.app.server.lock().expect("server poisoned");
-            server
-                .start_cancellable(|| self.app.quitting.load(Ordering::SeqCst))
-                .and_then(|url| {
-                    server.verify_web_ready(&url, || self.app.quitting.load(Ordering::SeqCst))?;
-                    Ok(url)
+            self.app
+                .marketplace
+                .pending_web_install_packages()
+                .and_then(|packages| {
+                    server.start_with_plugin_verification(&packages, || {
+                        self.app.quitting.load(Ordering::SeqCst)
+                    })
                 })
         };
         match outcome {
@@ -3031,8 +3050,8 @@ impl MarketService for MarketActivationService<'_> {
     }
 }
 
-/// A marketplace rollback is justified only when the managed process ran but
-/// never served a working Web document. Infrastructure failures (port
+/// A marketplace rollback is justified when the managed process fails Web
+/// readiness or reports that a pending package did not activate. Infrastructure failures (port
 /// allocation, guard spawn/ownership, output capture, shutdown) leave the
 /// unverified batch intact for diagnosis instead of blaming and deleting an
 /// unrelated plugin change. Runtime replacement is also excluded because the
@@ -3041,7 +3060,11 @@ fn should_rollback_marketplace_after_start_failure(
     error: &AppError,
     runtime_replaced: bool,
 ) -> bool {
-    !runtime_replaced && error.code == "serviceNoAddress"
+    !runtime_replaced
+        && matches!(
+            error.code.as_str(),
+            "serviceNoAddress" | "marketPluginActivationFailed"
+        )
 }
 
 fn incompatible_plugin_packages(error: &AppError) -> Vec<String> {

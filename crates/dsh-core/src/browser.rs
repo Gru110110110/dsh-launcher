@@ -8,7 +8,11 @@ use std::{collections::HashSet, path::PathBuf, process::Command};
 
 #[cfg(windows)]
 use crate::child_process::configure_process_group;
-use crate::{AppError, AppResult, child_process::new_command, model::BrowserChoice};
+use crate::{
+    AppError, AppResult,
+    child_process::new_command,
+    model::{BrowserChoice, LauncherPhase, LauncherSnapshot},
+};
 
 #[derive(Debug, Clone)]
 pub struct BrowserCatalog {
@@ -50,6 +54,18 @@ impl BrowserCatalog {
         self.entries.iter().any(|entry| entry.choice.id == id)
     }
 
+    /// Open the verified Web URL when a managed service becomes ready.
+    pub fn open_ready_session(
+        &self,
+        snapshot: &LauncherSnapshot,
+        previous_ready_url: Option<&str>,
+    ) -> AppResult<()> {
+        if let Some(url) = newly_ready_url(snapshot, previous_ready_url) {
+            self.open(&snapshot.selected_browser_id, url)?;
+        }
+        Ok(())
+    }
+
     pub fn open(&self, id: &str, url: &str) -> AppResult<()> {
         url::Url::parse(url).map_err(|_| AppError::new("invalidWebUrl"))?;
         let entry = self
@@ -68,6 +84,19 @@ impl BrowserCatalog {
             None => open_default(url),
         }
     }
+}
+
+fn newly_ready_url<'a>(
+    snapshot: &'a LauncherSnapshot,
+    previous_ready_url: Option<&str>,
+) -> Option<&'a str> {
+    if snapshot.phase != LauncherPhase::Ready {
+        return None;
+    }
+    snapshot
+        .web_url
+        .as_deref()
+        .filter(|url| Some(*url) != previous_ready_url)
 }
 
 fn spawn(command: &mut Command) -> AppResult<()> {
@@ -166,5 +195,33 @@ fn discover_windows(entries: &mut Vec<BrowserEntry>) {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_handoff_occurs_once_per_ready_web_session() {
+        let first = "http://127.0.0.1:3080/?token=first-fixture";
+        let second = "http://127.0.0.1:3080/?token=second-fixture";
+        let mut snapshot = LauncherSnapshot::initial("test");
+
+        snapshot.phase = LauncherPhase::Starting;
+        snapshot.web_url = Some(first.into());
+        assert_eq!(newly_ready_url(&snapshot, None), None);
+
+        snapshot.phase = LauncherPhase::Ready;
+        assert_eq!(newly_ready_url(&snapshot, None), Some(first));
+        snapshot.selected_browser_id = "chrome".into();
+        assert_eq!(newly_ready_url(&snapshot, Some(first)), None);
+
+        snapshot.web_url = Some(second.into());
+        assert_eq!(newly_ready_url(&snapshot, Some(first)), Some(second));
+        assert_eq!(newly_ready_url(&snapshot, Some(second)), None);
+
+        snapshot.web_url = None;
+        assert_eq!(newly_ready_url(&snapshot, Some(second)), None);
     }
 }

@@ -16,13 +16,16 @@
 //! - Every mutation is published with directory renames and retained as one
 //!   rollback batch until a subsequent Harness start verifies it.
 
+#[cfg(test)]
+use crate::child_process::OUTPUT_CAP;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -36,7 +39,7 @@ use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::{
-    child_process::{configure_process_group, new_command},
+    child_process::{new_command, run_child},
     error::{AppError, AppResult},
     paths::ApplicationPaths,
 };
@@ -81,7 +84,6 @@ const MARKET_CATALOG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CATALOG_MAX_BYTES: usize = 96 * 1024 * 1024;
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
-const OUTPUT_CAP: usize = 256 * 1024;
 const TARBALL_MAX_BYTES: usize = 128 * 1024 * 1024;
 const TARBALL_MAX_FILES: usize = 50_000;
 const COMPAT_CONCURRENCY: usize = 8;
@@ -100,10 +102,6 @@ const COMPAT_UNRESOLVED_TTL: Duration = Duration::from_secs(5 * 60);
 /// Uninstalled skills stay recoverable in the trash for 30 days.
 const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CORRUPT_PENDING_RETENTION: usize = 5;
-/// How long to wait for the output reader after the child has exited; a
-/// backgrounded grandchild that keeps the pipes open can delay EOF
-/// indefinitely, so this bounds the wait and returns whatever arrived.
-const READER_GRACE: Duration = Duration::from_secs(5);
 const SKILL_INSTALL_METADATA: &str = ".dsh-market-install.json";
 const MAX_SKILL_SETUP_STEPS: usize = 8;
 const MAX_SKILL_SETUP_COMMAND_BYTES: usize = 1_000;
@@ -1418,6 +1416,26 @@ impl Marketplace {
         names.join(", ")
     }
 
+    pub fn pending_web_install_packages(&self) -> AppResult<Vec<String>> {
+        let Some(pending) = self.pending_verification()? else {
+            return Ok(Vec::new());
+        };
+        let receipts = read_receipts(&self.profile_dir(DEFAULT_PROFILE))?;
+        let mut packages: Vec<_> = pending
+            .changes
+            .iter()
+            .filter(|change| {
+                change.profile.as_deref() == Some(DEFAULT_PROFILE)
+                    && change.action == MarketOperationKind::Install
+            })
+            .filter_map(|change| receipts.plugins.get(&change.plugin_id))
+            .flat_map(|receipt| receipt.packages.iter().cloned())
+            .collect();
+        packages.sort_unstable();
+        packages.dedup();
+        Ok(packages)
+    }
+
     pub fn has_pending_web_rollback(&self) -> bool {
         self.last_good_profile(DEFAULT_PROFILE).exists()
             || self
@@ -2444,12 +2462,8 @@ impl Marketplace {
     /// its directory is published as the active profile.
     fn verify_profile_composition(&self, profile: &str) -> AppResult<()> {
         self.require_runtime()?;
-        let mut command = new_command(&self.paths.node_bin);
+        let mut command = crate::profile_check::composition_command(&self.paths, profile);
         command
-            .arg(&self.paths.dsh_bin)
-            .arg("--profile")
-            .arg(profile)
-            .arg("--dump-config")
             .current_dir(&self.paths.app_home)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -6049,108 +6063,6 @@ fn command_env_path(
     }
     joined.push_str(&current.to_string_lossy());
     Some(joined.into())
-}
-
-/// Run a child to completion with output capture and a hard timeout. Output
-/// is delivered over a channel with a bounded grace period so a backgrounded
-/// grandchild that keeps the pipes open can never block the caller forever.
-fn run_child(mut command: Command, timeout: Duration) -> AppResult<(bool, String)> {
-    configure_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| AppError::io("processSpawnFailed", &error))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
-    let streams: Vec<Box<dyn Read + Send>> = stdout
-        .map(|stream| Box::new(stream) as Box<dyn Read + Send>)
-        .into_iter()
-        .chain(stderr.map(|stream| Box::new(stream) as Box<dyn Read + Send>))
-        .collect();
-    let readers = streams.len();
-    for mut reader in streams {
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let mut output = Vec::new();
-            let mut buffer = [0_u8; 8192];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if output.len() < OUTPUT_CAP {
-                            let take = n.min(OUTPUT_CAP - output.len());
-                            output.extend_from_slice(&buffer[..take]);
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        log::debug!("child output read failed: {error}");
-                        break;
-                    }
-                }
-            }
-            let _ = sender.send(output);
-        });
-    }
-    drop(sender);
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = collect_reader_output(&receiver, readers);
-                return Ok((
-                    status.success(),
-                    String::from_utf8_lossy(&output).into_owned(),
-                ));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_child(&mut child);
-                    let _ = child.wait();
-                    let output = collect_reader_output(&receiver, readers);
-                    let text = String::from_utf8_lossy(&output).into_owned();
-                    return Ok((false, format!("timed out after {timeout:?}; {text}")));
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => {
-                let _ = collect_reader_output(&receiver, readers);
-                return Err(error.into());
-            }
-        }
-    }
-}
-
-fn collect_reader_output(receiver: &std::sync::mpsc::Receiver<Vec<u8>>, readers: usize) -> Vec<u8> {
-    let deadline = Instant::now() + READER_GRACE;
-    let mut combined = Vec::new();
-    for _ in 0..readers {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(output) = receiver.recv_timeout(remaining) else {
-            break;
-        };
-        if combined.len() < OUTPUT_CAP {
-            let take = output.len().min(OUTPUT_CAP - combined.len());
-            combined.extend_from_slice(&output[..take]);
-        }
-    }
-    combined
-}
-
-fn kill_child(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        unsafe {
-            let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        // Kill the whole tree: `child.kill()` only terminates the direct
-        // child, and surviving grandchildren holding the output pipes would
-        // stall the reader forever.
-        crate::runtime::terminate_tree(child.id(), true);
-    }
 }
 
 fn tail(value: &str, limit: usize) -> String {

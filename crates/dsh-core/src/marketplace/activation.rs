@@ -44,8 +44,8 @@ impl Marketplace {
                         && entry.plugin_id.as_deref() == Some(plugin_id))
             })
             .collect();
-        // Inactive copies need no service restart. Process web last, so the
-        // existing Harness startup opens the browser once after all removals.
+        // Inactive copies need no service restart. Process web last so all
+        // removals complete before the managed service restarts.
         targets.sort_by_key(|entry| {
             (
                 entry.profile.as_deref() == Some(DEFAULT_PROFILE),
@@ -117,6 +117,9 @@ impl Marketplace {
         // rename a rollback over a process whose shutdown we cannot establish.
         service.stop()?;
         if let Err(start_error) = service.start() {
+            if crate::profile_check::credential_check_failed(&start_error) {
+                return Err(start_error);
+            }
             service.stop()?;
             self.rollback_web_pending_while_guarded()?;
             service.start().map_err(|restore_error| {
@@ -134,8 +137,6 @@ impl Marketplace {
             log::warn!("verified marketplace cleanup pending: {error}");
         }
         result.restart_required = false;
-        // Harness already opens its launch URL during startup. Do not launch
-        // the browser again from the marketplace activation path.
         Ok(result)
     }
 }

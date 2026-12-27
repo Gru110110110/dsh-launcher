@@ -18,6 +18,7 @@ pub mod paths;
 pub mod pet;
 pub mod preferences;
 mod process_recovery;
+mod profile_check;
 pub mod remote;
 pub mod runtime;
 pub mod service;
